@@ -1,8 +1,5 @@
 # Visual Flow Explorer — VS Code Execution Flow & Flowchart Extension
 
-**Author:** Hanjo Winter  
-**Version:** 1.0.1
-
 Interactive code execution flow visualizer for TypeScript & JavaScript projects (React, Express, Fetch/Axios, Vite Proxy, PostgreSQL/SQL). Companion extension to **Code Explorer**, focusing on **control flow, call sequences, and step-through execution**.
 
 ## Features
