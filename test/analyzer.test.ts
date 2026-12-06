@@ -539,3 +539,209 @@ urlpatterns = [
     }
   });
 });
+
+describe("Visual Flow Explorer v1.3.0 — Go (Gin/GORM/net-http) & Java (Spring Boot/JPA)", () => {
+  it("builds Go & Java CFGs and traces polyglot Frontend -> Proxy -> Go Gin/GORM & Java Spring Boot -> DB", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vfe-go-java-test-"));
+    try {
+      fs.mkdirSync(path.join(tmpDir, "frontend/src"), { recursive: true });
+      fs.mkdirSync(path.join(tmpDir, "go-backend/handler"), { recursive: true });
+      fs.mkdirSync(path.join(tmpDir, "go-backend/service"), { recursive: true });
+      fs.mkdirSync(path.join(tmpDir, "java-backend/src/main/java/com/acme/controller"), { recursive: true });
+      fs.mkdirSync(path.join(tmpDir, "java-backend/src/main/java/com/acme/service"), { recursive: true });
+
+      // Shared Frontend + Vite Proxy
+      fs.writeFileSync(
+        path.join(tmpDir, "frontend/vite.config.ts"),
+        `export default {
+  server: {
+    proxy: {
+      "/api": { target: "http://backend:8080", rewrite: (p) => p.replace(/^\\/api/, "") }
+    }
+  }
+};`
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, "frontend/src/api.ts"),
+        `export async function loadBook(id: number) {
+  const res = await fetch(\`/api/books/\${id}\`);
+  return res.json();
+}
+export async function loadCustomer(id: number) {
+  const res = await fetch(\`/api/customers/\${id}\`);
+  return res.json();
+}`
+      );
+
+      // Go Gin + GORM backend
+      fs.writeFileSync(
+        path.join(tmpDir, "go-backend/service/books.go"),
+        `package service
+
+func FindBook(id int, tags []string, mode string) (Book, error) {
+    var book Book
+    for _, t := range tags {
+        if t == "" {
+            continue
+        }
+    }
+    switch mode {
+    case "fast":
+        db.First(&book, id)
+    case "full":
+        db.Find(&book)
+    }
+    return book, nil
+}
+`
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, "go-backend/handler/books.go"),
+        `package handler
+
+import (
+    "net/http"
+    "myapp/go-backend/service"
+)
+
+func GetBook(c *gin.Context) {
+    defer logClose()
+    go auditEvent()
+    book, err := service.FindBook(1, nil, "fast")
+    if err != nil {
+        c.JSON(http.StatusNotFound, gin.H{"error": "missing"})
+        return
+    }
+    c.JSON(http.StatusOK, book)
+}
+`
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, "go-backend/main.go"),
+        `package main
+
+import (
+    "github.com/gin-gonic/gin"
+    "myapp/go-backend/handler"
+)
+
+func main() {
+    r := gin.Default()
+    books := r.Group("/books")
+    books.GET("/:id", handler.GetBook)
+    r.Run(":8080")
+}
+`
+      );
+
+      // Java Spring Boot backend
+      fs.writeFileSync(
+        path.join(tmpDir, "java-backend/src/main/java/com/acme/service/CustomerService.java"),
+        `package com.acme.service;
+
+@Service
+public class CustomerService {
+    private final CustomerRepository customerRepository;
+
+    public Customer findCustomer(Long id) {
+        if (id == null) {
+            throw new IllegalArgumentException("id required");
+        }
+        return customerRepository.findById(id).orElse(null);
+    }
+}
+`
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, "java-backend/src/main/java/com/acme/controller/CustomerController.java"),
+        `package com.acme.controller;
+
+import com.acme.service.CustomerService;
+
+@RestController
+@RequestMapping("/customers")
+public class CustomerController {
+    private final CustomerService customerService;
+
+    @GetMapping("/{id}")
+    public ResponseEntity<Customer> getById(@PathVariable Long id) {
+        try {
+            Customer c = customerService.findCustomer(id);
+            if (c == null) {
+                return ResponseEntity.notFound().build();
+            }
+            return ResponseEntity.ok(c);
+        } catch (Exception ex) {
+            return ResponseEntity.badRequest().build();
+        }
+    }
+}
+`
+      );
+
+      const project = await analyzeFlowProject(tmpDir);
+
+      // 1. Go E2E: loadBook -> Vite Proxy -> Gin GET /books/:id -> handler.GetBook -> service.FindBook -> GORM DB book
+      const goE2E = Object.values(project.endToEndFlows).find(
+        (fl) => fl.title === "loadBook"
+      );
+      assert.ok(goE2E, "Should build polyglot E2E flow for Go Gin loadBook");
+      assert.ok(goE2E.layers.includes("frontend"));
+      assert.ok(goE2E.layers.includes("proxy"));
+      assert.ok(goE2E.layers.includes("backend"));
+      assert.ok(goE2E.layers.includes("database"));
+      assert.ok(goE2E.steps.some((s) => s.title === "GetBook"), "Should trace into Go handler GetBook");
+      assert.ok(goE2E.steps.some((s) => s.title === "FindBook"), "Should trace into Go service FindBook");
+      assert.ok(
+        goE2E.steps.some((s) => s.sqlTable === "book" && s.sqlOp === "SELECT"),
+        "Should trace GORM db.First(&book) to database lane"
+      );
+
+      // Verify Go CFG nodes (DEFER, GOROUTINE, FOR RANGE, SWITCH without default)
+      const getBookFn = Object.values(project.functions).find((f) => f.name === "GetBook");
+      assert.ok(getBookFn?.nodes.some((n) => n.badge === "DEFER"), "Should emit DEFER node");
+      assert.ok(getBookFn?.nodes.some((n) => n.badge === "GOROUTINE"), "Should emit GOROUTINE node");
+      assert.ok(getBookFn?.nodes.some((n) => n.badge === "RES 404"), "Should classify http.StatusNotFound as RES 404");
+
+      const findBookFn = Object.values(project.functions).find((f) => f.name === "FindBook");
+      assert.ok(findBookFn?.nodes.some((n) => n.badge === "FOR RANGE"), "Should emit FOR RANGE loop node");
+      assert.ok(
+        project.diagnostics.some(
+          (d) => d.category === "missing-switch-default" && d.functionId === findBookFn?.id
+        ),
+        "Should flag Go switch without default"
+      );
+
+      // 2. Java Spring Boot E2E: loadCustomer -> Vite Proxy -> CustomerController.getById -> CustomerService.findCustomer -> JPA customer
+      const javaE2E = Object.values(project.endToEndFlows).find(
+        (fl) => fl.title === "loadCustomer"
+      );
+      assert.ok(javaE2E, "Should build polyglot E2E flow for Java Spring Boot loadCustomer");
+      assert.ok(javaE2E.layers.includes("frontend"));
+      assert.ok(javaE2E.layers.includes("proxy"));
+      assert.ok(javaE2E.layers.includes("backend"));
+      assert.ok(javaE2E.layers.includes("database"));
+      assert.ok(
+        javaE2E.steps.some((s) => s.title === "CustomerController.getById"),
+        "Should trace into Spring Boot CustomerController.getById"
+      );
+      assert.ok(
+        javaE2E.steps.some((s) => s.title === "CustomerService.findCustomer"),
+        "Should resolve injected customerService.findCustomer()"
+      );
+      assert.ok(
+        javaE2E.steps.some((s) => s.sqlTable === "customer" && s.sqlOp === "SELECT"),
+        "Should trace Spring Data JPA customerRepository.findById() to database lane"
+      );
+
+      const ctrlFn = Object.values(project.functions).find(
+        (f) => f.qualifiedName === "CustomerController.getById"
+      );
+      assert.ok(ctrlFn?.nodes.some((n) => n.kind === "try"));
+      assert.ok(ctrlFn?.nodes.some((n) => n.kind === "catch"));
+      assert.ok(ctrlFn?.nodes.some((n) => n.badge === "RES 404"));
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

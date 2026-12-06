@@ -2,7 +2,7 @@
 
 By **Hanjo Winter**
 
-Interactive code execution flow visualizer for **TypeScript, JavaScript & Python** projects (**React, Vue, Svelte, Astro, Angular, Next.js, Express, Fastify, Hono, Koa, NestJS, Python FastAPI, Flask, Django, SQLAlchemy, Prisma, Drizzle, Supabase, Mongoose, PostgreSQL/SQL, Vite & Nginx**). Companion extension to **Visual Code Explorer**, focusing on **control flow, call sequences, and step-through execution**.
+Interactive code execution flow visualizer for **TypeScript, JavaScript, Python, Go & Java** projects (**React, Vue, Svelte, Astro, Angular, Next.js, Express, Fastify, Hono, Koa, NestJS, Python FastAPI, Flask, Django, Go Gin/Echo/Fiber/Chi, Java Spring Boot, Prisma, Drizzle, Supabase, SQLAlchemy, GORM, JPA, PostgreSQL/SQL, Vite & Nginx**). Companion extension to **Visual Code Explorer**, focusing on **control flow, call sequences, and step-through execution**.
 
 ## Features
 
@@ -41,4 +41,4 @@ npm test
 ```bash
 npm run package
 ```
-Then install via `code --install-extension visual-flow-explorer-1.2.0.vsix`.
+Then install via `code --install-extension visual-flow-explorer-1.3.0.vsix`.

@@ -1,8 +1,8 @@
 {
   "name": "visual-flow-explorer",
   "displayName": "Visual Flow Explorer",
-  "description": "Interactive code execution flow visualizer for TS/JS & Python projects (React, Vue, Svelte, Astro, Angular, Next.js, Express, Fastify, Hono, NestJS, Python FastAPI, Flask, Django, SQLAlchemy, Prisma, Drizzle, Supabase, SQL, Vite & Nginx).",
-  "version": "1.2.0",
+  "description": "Interactive code execution flow visualizer for TS/JS, Python, Go & Java projects (React, Vue, Svelte, Astro, Angular, Next.js, Express, Fastify, Hono, NestJS, FastAPI, Flask, Django, Go Gin/Echo/Fiber/Chi, Java Spring Boot, Prisma, Drizzle, Supabase, SQLAlchemy, GORM, JPA, SQL, Vite & Nginx).",
+  "version": "1.3.0",
   "license": "MIT",
   "author": "Hanjo Winter",
   "publisher": "hanjo-winter",
@@ -138,12 +138,12 @@
       "editor/context": [
         {
           "command": "flowExplorer.showFunctionFlow",
-          "when": "editorLangId =~ /^(typescript|typescriptreact|javascript|javascriptreact|vue|svelte|astro|python)$/",
+          "when": "editorLangId =~ /^(typescript|typescriptreact|javascript|javascriptreact|vue|svelte|astro|python|go|java)$/",
           "group": "navigation@1"
         },
         {
           "command": "flowExplorer.traceEndToEnd",
-          "when": "editorLangId =~ /^(typescript|typescriptreact|javascript|javascriptreact|vue|svelte|astro|python)$/",
+          "when": "editorLangId =~ /^(typescript|typescriptreact|javascript|javascriptreact|vue|svelte|astro|python|go|java)$/",
           "group": "navigation@2"
         }
       ]

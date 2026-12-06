@@ -13,6 +13,7 @@ import type {
 } from "../shared/flowTypes";
 import type { AnalyzedFunctionRaw } from "./cfgBuilder";
 import type { ScannedFile } from "./fileScanner";
+import type { AnalyzedGoJavaFile } from "./goJavaCfgBuilder";
 import type { AnalyzedPythonFile } from "./pythonCfgBuilder";
 
 export interface ProxyRule {
@@ -430,14 +431,52 @@ function resolvePythonModule(
   return null;
 }
 
+function resolveGoPackageFiles(
+  importPath: string,
+  goFiles: ScannedFile[]
+): ScannedFile[] {
+  const segs = importPath.split("/").filter(Boolean);
+  if (segs.length === 0) return [];
+  // Try progressively shorter suffixes of the Go module import path against workspace dirs
+  for (let start = 0; start < segs.length; start++) {
+    const suffix = segs.slice(start).join("/");
+    const matches = goFiles.filter((f) => {
+      const dir = path.dirname(f.relPath).replace(/\\/g, "/");
+      return dir === suffix || dir.endsWith("/" + suffix);
+    });
+    if (matches.length > 0) return matches;
+  }
+  return [];
+}
+
+function resolveJavaClassFile(
+  importPathOrClass: string,
+  javaFiles: ScannedFile[],
+  goJavaFiles: Map<string, AnalyzedGoJavaFile>
+): ScannedFile | undefined {
+  const simpleName = importPathOrClass.split(".").pop() ?? importPathOrClass;
+  const fqnSlashes = importPathOrClass.replace(/\./g, "/");
+  const exact = javaFiles.find(
+    (f) => f.relPath.endsWith(`/${fqnSlashes}.java`) || f.relPath === `${fqnSlashes}.java`
+  );
+  if (exact) return exact;
+  return javaFiles.find((f) => {
+    const gj = goJavaFiles.get(f.absPath);
+    return gj?.classNames.includes(simpleName) || path.basename(f.relPath, ".java") === simpleName;
+  });
+}
+
 export function traceProjectFlows(
   files: ScannedFile[],
   sourceFiles: Map<string, ts.SourceFile>,
   analyzedRaw: AnalyzedFunctionRaw[],
-  pythonFiles: Map<string, AnalyzedPythonFile> = new Map()
+  pythonFiles: Map<string, AnalyzedPythonFile> = new Map(),
+  goJavaFiles: Map<string, AnalyzedGoJavaFile> = new Map()
 ): ProjectTraceResult {
   const filesByAbs = new Map(files.map((f) => [f.absPath, f]));
   const pyScannedFiles = files.filter((f) => f.ext === ".py");
+  const goScannedFiles = files.filter((f) => f.ext === ".go");
+  const javaScannedFiles = files.filter((f) => f.ext === ".java");
   const functionsById = new Map<string, FunctionFlow>();
   const functionsByFile = new Map<string, FunctionFlow[]>();
   const importsByFile = new Map<string, ImportBinding[]>();
@@ -469,6 +508,88 @@ export function traceProjectFlows(
         }
       }
       importsByFile.set(file.absPath, pyBindings);
+      continue;
+    }
+
+    const gj = goJavaFiles.get(file.absPath);
+    if (gj) {
+      const gjBindings: ImportBinding[] = [];
+      if (gj.lang === "go") {
+        // 1. Go package imports -> bind pkgAlias to every .go file in that package dir
+        for (const imp of gj.imports) {
+          const targets = resolveGoPackageFiles(imp.importPath, goScannedFiles);
+          for (const t of targets) {
+            gjBindings.push({
+              localName: imp.localName,
+              importedName: "*",
+              targetAbsPath: t.absPath,
+            });
+          }
+        }
+        // 2. Sibling .go files in same directory (same Go package)
+        const myDir = path.dirname(file.absPath);
+        for (const sib of goScannedFiles) {
+          if (sib.absPath !== file.absPath && path.dirname(sib.absPath) === myDir) {
+            for (const fn of functionsByFile.get(sib.absPath) ?? []) {
+              gjBindings.push({
+                localName: fn.name,
+                importedName: fn.name,
+                targetAbsPath: sib.absPath,
+              });
+            }
+          }
+        }
+        // 3. Go struct fields (`h.service.GetUser` -> field `service` of type `service.UserService` or `UserService`)
+        for (const fb of gj.fieldBindings) {
+          const parts = fb.typeName.split(".");
+          if (parts.length === 2) {
+            const pkgMatches = gjBindings.filter((b) => b.localName === parts[0]);
+            for (const pm of pkgMatches) {
+              gjBindings.push({
+                localName: fb.fieldName,
+                importedName: "*",
+                targetAbsPath: pm.targetAbsPath,
+              });
+            }
+          } else {
+            const owner = goScannedFiles.find((f) =>
+              goJavaFiles.get(f.absPath)?.classNames.includes(fb.typeName)
+            );
+            if (owner) {
+              gjBindings.push({
+                localName: fb.fieldName,
+                importedName: "*",
+                targetAbsPath: owner.absPath,
+              });
+            }
+          }
+        }
+      } else {
+        // Java: imports + same-package classes + Spring DI fields
+        for (const imp of gj.imports) {
+          const target = resolveJavaClassFile(imp.importPath, javaScannedFiles, goJavaFiles);
+          if (target) {
+            gjBindings.push({
+              localName: imp.localName,
+              importedName: "*",
+              targetAbsPath: target.absPath,
+            });
+          }
+        }
+        for (const fb of gj.fieldBindings) {
+          const target =
+            gjBindings.find((b) => b.localName === fb.typeName)?.targetAbsPath ??
+            resolveJavaClassFile(fb.typeName, javaScannedFiles, goJavaFiles)?.absPath;
+          if (target) {
+            gjBindings.push({
+              localName: fb.fieldName,
+              importedName: "*",
+              targetAbsPath: target,
+            });
+          }
+        }
+      }
+      importsByFile.set(file.absPath, gjBindings);
       continue;
     }
 
@@ -532,12 +653,18 @@ export function traceProjectFlows(
       return undefined;
     }
 
-    // Member call: e.g. service.getAllCountries(...)
+    // Member call: e.g. service.getAllCountries(...) — check ALL matching bindings (important for multi-file Go packages!)
     const imports = importsByFile.get(fromFileAbs) ?? [];
-    const nsImp = imports.find((b) => b.localName === objectName);
-    if (nsImp && memberName) {
-      const targetFns = functionsByFile.get(nsImp.targetAbsPath) ?? [];
-      return targetFns.find((f) => f.name === memberName);
+    if (memberName) {
+      for (const nsImp of imports) {
+        if (nsImp.localName !== objectName) continue;
+        const targetFns = functionsByFile.get(nsImp.targetAbsPath) ?? [];
+        const match = targetFns.find((f) => f.name === memberName);
+        if (match) return match;
+      }
+      // Fallback: same-file receiver/class method (e.g. Go `h.GetUser` in same file)
+      const localMem = localFns.find((f) => f.name === memberName);
+      if (localMem) return localMem;
     }
     return undefined;
   };
@@ -884,6 +1011,50 @@ export function traceProjectFlows(
             handlerFn
           );
         }
+      }
+    }
+
+    // 2e. Go (Gin/Echo/Fiber/Chi/net-http) & Java (Spring Boot) routes
+    for (const gjFile of [...goScannedFiles, ...javaScannedFiles]) {
+      const gj = goJavaFiles.get(gjFile.absPath);
+      if (!gj) continue;
+
+      for (const r of gj.routes) {
+        let handlerFn = r.handlerFunctionId
+          ? functionsById.get(r.handlerFunctionId)
+          : undefined;
+
+        if (!handlerFn && r.handlerRefName) {
+          const parts = r.handlerRefName.split(".");
+          handlerFn =
+            parts.length === 2
+              ? resolveCallee(gjFile.absPath, r.handlerRefName, parts[0], parts[1])
+              : resolveCallee(gjFile.absPath, r.handlerRefName);
+          // Fallback: search Go handlers across project by method name if receiver var name differs (e.g. `userHandler.GetUser`)
+          if (!handlerFn && parts.length === 2) {
+            const meth = parts[1];
+            handlerFn = [...functionsById.values()].find(
+              (f) => f.filePath.endsWith(".go") && f.name === meth
+            );
+          }
+        }
+
+        routeCounter++;
+        registerRouteBinding(
+          {
+            id: `route::${routeCounter}::${r.method}::${r.fullPath}`,
+            method: r.method,
+            mountPath: "",
+            routePath: r.fullPath,
+            fullPath: r.fullPath,
+            routerFilePath: gjFile.absPath,
+            routerRelativePath: gjFile.relPath,
+            routerLine: r.line,
+            handlerFunctionId: handlerFn?.id,
+            middlewares: [],
+          },
+          handlerFn
+        );
       }
     }
 

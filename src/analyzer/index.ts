@@ -7,6 +7,11 @@ import {
 } from "./cfgBuilder";
 import { buildFlowDiagnostics } from "./diagnostics";
 import { scanCodeFiles } from "./fileScanner";
+import {
+  extractGoFile,
+  extractJavaFile,
+  type AnalyzedGoJavaFile,
+} from "./goJavaCfgBuilder";
 import { traceProjectFlows } from "./projectTracer";
 import {
   extractPythonFile,
@@ -22,6 +27,7 @@ export async function analyzeFlowProject(
 
   const sourceFiles = new Map<string, ts.SourceFile>();
   const pythonFiles = new Map<string, AnalyzedPythonFile>();
+  const goJavaFiles = new Map<string, AnalyzedGoJavaFile>();
   const analyzedRaw: AnalyzedFunctionRaw[] = [];
 
   for (const file of files) {
@@ -30,6 +36,12 @@ export async function analyzeFlowProject(
         const py = extractPythonFile(file);
         pythonFiles.set(file.absPath, py);
         for (const fn of py.functions) {
+          analyzedRaw.push(fn);
+        }
+      } else if (file.ext === ".go" || file.ext === ".java") {
+        const gj = file.ext === ".go" ? extractGoFile(file) : extractJavaFile(file);
+        goJavaFiles.set(file.absPath, gj);
+        for (const fn of gj.functions) {
           analyzedRaw.push(fn);
         }
       } else {
@@ -44,7 +56,13 @@ export async function analyzeFlowProject(
     }
   }
 
-  const trace = traceProjectFlows(files, sourceFiles, analyzedRaw, pythonFiles);
+  const trace = traceProjectFlows(
+    files,
+    sourceFiles,
+    analyzedRaw,
+    pythonFiles,
+    goJavaFiles
+  );
   const diagnostics = buildFlowDiagnostics(
     analyzedRaw,
     trace.unmatchedHttpCalls

@@ -37,6 +37,8 @@ const CODE_EXTENSIONS = new Set([
   ".svelte",
   ".astro",
   ".py",
+  ".go",
+  ".java",
   ".conf",
   ".prisma",
 ]);
@@ -88,6 +90,8 @@ export function inferLayerFromPath(relPath: string): LayerKind {
 
   if (
     lower.endsWith(".py") ||
+    lower.endsWith(".go") ||
+    lower.endsWith(".java") ||
     segs.includes("backend") ||
     segs.includes("server") ||
     segs.includes("api") ||

@@ -2,6 +2,19 @@
 
 All notable changes to **Visual Flow Explorer** will be documented in this file.
 
+## [1.3.0] - 2026-12-06
+
+### Added
+- **Go Language Support (100% local, zero external binaries)**:
+  - Full CFG builder for functions & receiver methods (`if`/`else if`/`else`, `for`/`for range`, `switch`/`select`, `defer`, `go` goroutines, `return`, `panic`, `break`, `continue`, cyclomatic complexity & diagnostics).
+  - **Gin, Echo, Fiber, Chi & `net/http`** router groups (`r.Group(...)`) and routes (`r.GET`, `app.Get`, `http.HandleFunc`, `c.JSON(http.Status*, ...)`).
+  - **GORM & Raw SQL (`database/sql`, `pgx`, `sqlx`)** + Go package/sibling call resolution and `http.Get`/`http.Post`.
+- **Java & Spring Boot Support (100% local, zero external binaries)**:
+  - Full CFG builder for Java classes & methods (`if`/`else if`/`else`, `for`, `while`, `do..while`, `switch`/`case`/`default`, `try`/`catch`/`finally`, `return`, `throw`, `ResponseEntity`).
+  - **Spring Boot** `@RestController`, `@Controller`, `@RequestMapping`, `@GetMapping`/`@PostMapping`/`@PutMapping`/`@PatchMapping`/`@DeleteMapping`, `@Service`, `@Repository`, and field-based dependency injection resolution.
+  - **Spring Data JPA & JDBC** (`*Repository.findById`/`findAll`/`save`/`deleteById`, `jdbcTemplate.query`, `@Query`) + `RestTemplate`/`WebClient`.
+- **Polyglot End-to-End Tracing & CodeLens**: Seamless Frontend → Proxy → Go / Java Spring Boot → DB traces, plus CodeLens and context menus for `.go` and `.java` files.
+
 ## [1.2.0] - 2026-12-06
 
 ### Added
