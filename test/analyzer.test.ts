@@ -364,3 +364,178 @@ app.get("/items", async (c) => {
     }
   });
 });
+
+describe("Visual Flow Explorer v1.2.0 — Python (FastAPI, Flask, Django, SQLAlchemy, Polyglot E2E)", () => {
+  it("builds Python CFGs (if/elif/else, loops, match/case, try/except/finally) and traces React -> Vite -> FastAPI -> SQLAlchemy & Django/Flask", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vfe-py-test-"));
+    try {
+      fs.mkdirSync(path.join(tmpDir, "frontend/src"), { recursive: true });
+      fs.mkdirSync(path.join(tmpDir, "backend/app/routers"), { recursive: true });
+      fs.mkdirSync(path.join(tmpDir, "backend/app/services"), { recursive: true });
+      fs.mkdirSync(path.join(tmpDir, "backend/django_app"), { recursive: true });
+
+      // React/TS Frontend calling Python FastAPI via Vite Proxy
+      fs.writeFileSync(
+        path.join(tmpDir, "frontend/vite.config.ts"),
+        `export default { server: { proxy: { "/api": { target: "http://backend:8000", rewrite: (p) => p.replace(/^\\/api/, "") } } } };`
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, "frontend/src/api.ts"),
+        `export async function fetchPyUser(id: number) {
+  const res = await fetch(\`/api/users/\${id}\`);
+  return res.json();
+}`
+      );
+
+      // FastAPI main.py mounting router
+      fs.writeFileSync(
+        path.join(tmpDir, "backend/app/main.py"),
+        `from fastapi import FastAPI
+from .routers import users
+
+app = FastAPI()
+app.include_router(users.router)
+`
+      );
+
+      // FastAPI router with if/try/except/raise HTTPException
+      fs.writeFileSync(
+        path.join(tmpDir, "backend/app/routers/users.py"),
+        `from fastapi import APIRouter, HTTPException
+from ..services.user_service import get_user_by_id
+
+router = APIRouter(prefix="/users")
+
+@router.get("/{user_id}")
+async def read_user(user_id: int):
+    try:
+        if user_id <= 0:
+            raise HTTPException(status_code=400, detail="Invalid ID")
+        user = await get_user_by_id(user_id)
+        if not user:
+            raise HTTPException(status_code=404, detail="Not found")
+        return user
+    except ValueError as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+`
+      );
+
+      // Python service with SQLAlchemy + rich control flow (elif, for, match without _, dead code, stub)
+      fs.writeFileSync(
+        path.join(tmpDir, "backend/app/services/user_service.py"),
+        `from sqlalchemy import select
+
+async def get_user_by_id(user_id: int):
+    result = await session.execute(select(User).where(User.id == user_id))
+    return result.scalars().first()
+
+def classify_scores(scores: list[int], tier: str) -> int:
+    total = 0
+    for s in scores:
+        if s < 0:
+            continue
+        elif s > 100:
+            break
+        else:
+            total += s
+    match tier:
+        case "gold":
+            return total * 2
+            unreachable_x = 1
+        case "silver":
+            return total
+    return total
+
+def unimplemented_stub():
+    pass
+`
+      );
+
+      // Django urls.py + views.py with Django ORM
+      fs.writeFileSync(
+        path.join(tmpDir, "backend/django_app/views.py"),
+        `def get_post(request, post_id):
+    post = Post.objects.get(id=post_id)
+    return JsonResponse({"id": post.id})
+`
+      );
+      fs.writeFileSync(
+        path.join(tmpDir, "backend/django_app/urls.py"),
+        `from . import views
+urlpatterns = [
+    path("posts/<int:post_id>/", views.get_post),
+]
+`
+      );
+
+      const project = await analyzeFlowProject(tmpDir);
+
+      // 1. Polyglot E2E: TS fetchPyUser -> Vite Proxy -> FastAPI read_user -> user_service.get_user_by_id -> DB user
+      const polyE2E = Object.values(project.endToEndFlows).find(
+        (fl) => fl.title === "fetchPyUser"
+      );
+      assert.ok(polyE2E, "Should build polyglot E2E flow from TS api.ts to Python FastAPI");
+      assert.ok(polyE2E.layers.includes("frontend"));
+      assert.ok(polyE2E.layers.includes("proxy"));
+      assert.ok(polyE2E.layers.includes("backend"));
+      assert.ok(polyE2E.layers.includes("database"));
+      assert.ok(
+        polyE2E.steps.some((s) => s.title === "read_user"),
+        "Should trace into FastAPI read_user handler"
+      );
+      assert.ok(
+        polyE2E.steps.some((s) => s.title === "get_user_by_id"),
+        "Should trace into Python user_service.get_user_by_id"
+      );
+      assert.ok(
+        polyE2E.steps.some((s) => s.sqlTable === "user" && s.sqlOp === "SELECT"),
+        "Should trace SQLAlchemy select(User) to database lane"
+      );
+
+      // 2. Python CFG: classify_scores (FOR loop, IF/ELIF, MATCH, unreachable code, missing wildcard)
+      const classifyFn = Object.values(project.functions).find(
+        (f) => f.name === "classify_scores"
+      );
+      assert.ok(classifyFn, "Should extract Python classify_scores");
+      assert.ok(classifyFn.nodes.some((n) => n.badge === "FOR"));
+      assert.ok(classifyFn.nodes.some((n) => n.badge === "ELIF"));
+      assert.ok(classifyFn.nodes.some((n) => n.badge === "MATCH"));
+      assert.ok(classifyFn.edges.some((e) => e.kind === "loop-back"));
+      assert.ok(
+        project.diagnostics.some(
+          (d) => d.category === "unreachable-code" && d.functionId === classifyFn.id
+        ),
+        "Should detect unreachable statement in Python match case"
+      );
+      assert.ok(
+        project.diagnostics.some(
+          (d) => d.category === "missing-switch-default" && d.functionId === classifyFn.id
+        ),
+        "Should detect Python match without wildcard `_`"
+      );
+
+      // 3. Python stub detection
+      assert.ok(
+        project.diagnostics.some(
+          (d) => d.category === "stub-function" && d.title.includes("unimplemented_stub")
+        ),
+        "Should detect Python pass stub function"
+      );
+
+      // 4. Django route -> view -> Post.objects.get
+      const djRoute = project.entryPoints.find(
+        (e) => e.kind === "http-route" && e.httpPath === "/posts/:post_id"
+      );
+      assert.ok(djRoute, "Should discover Django route /posts/:post_id");
+      const djFlow = djRoute.endToEndFlowId
+        ? project.endToEndFlows[djRoute.endToEndFlowId]
+        : undefined;
+      assert.ok(
+        djFlow?.steps.some((s) => s.sqlTable === "post" && s.sqlOp === "SELECT"),
+        "Should trace Django Post.objects.get() to database lane"
+      );
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

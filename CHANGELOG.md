@@ -2,6 +2,18 @@
 
 All notable changes to **Visual Flow Explorer** will be documented in this file.
 
+## [1.2.0] - 2026-12-06
+
+### Added
+- **Full Python Language Support (100% local, zero external binaries)**:
+  - Indentation-aware Python AST & Control-Flow Graph builder for `def` / `async def`, class methods, `if`/`elif`/`else`, `for`/`async for`/`while` with `break`/`continue`, `match`/`case`, `try`/`except`/`else`/`finally`, `with`/`async with`, `return`, `raise`, cyclomatic complexity, dead-code & stub detection.
+  - **FastAPI** (`@app.get`/`@router.post`, `APIRouter(prefix=...)`, `app.include_router(..., prefix=...)`, `raise HTTPException(status_code=...)`).
+  - **Flask** (`@app.route`, `@bp.get`, `Blueprint(..., url_prefix=...)`, `app.register_blueprint`).
+  - **Django** (`urls.py` `path(...)` & `include(...)`, views, `JsonResponse`, and Django ORM `Model.objects.*`).
+  - **SQLAlchemy / SQLModel & Raw SQL** (`select(Model)`, `session.execute`, `db.query(Model)`, `cursor.execute("SELECT ...")`) + Python HTTP clients (`requests`, `httpx`).
+  - **Polyglot End-to-End Tracing**: Seamless traces from React/Vue/Svelte `fetch`/`axios` → Vite/Nginx Proxy → Python FastAPI/Flask/Django → Database in Swimlane & Sequence Diagrams!
+  - CodeLens (`Show Flow` / `Trace E2E`) and editor context menus enabled for `.py` files.
+
 ## [1.1.0] - 2026-12-06
 
 ### Added

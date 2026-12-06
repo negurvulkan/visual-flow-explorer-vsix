@@ -100,6 +100,7 @@ export function activate(context: vscode.ExtensionContext): void {
         { language: "vue", scheme: "file" },
         { language: "svelte", scheme: "file" },
         { language: "astro", scheme: "file" },
+        { language: "python", scheme: "file" },
       ],
       codeLensProvider
     )

@@ -36,6 +36,7 @@ const CODE_EXTENSIONS = new Set([
   ".vue",
   ".svelte",
   ".astro",
+  ".py",
   ".conf",
   ".prisma",
 ]);
@@ -86,6 +87,7 @@ export function inferLayerFromPath(relPath: string): LayerKind {
   }
 
   if (
+    lower.endsWith(".py") ||
     segs.includes("backend") ||
     segs.includes("server") ||
     segs.includes("api") ||

@@ -8,6 +8,10 @@ import {
 import { buildFlowDiagnostics } from "./diagnostics";
 import { scanCodeFiles } from "./fileScanner";
 import { traceProjectFlows } from "./projectTracer";
+import {
+  extractPythonFile,
+  type AnalyzedPythonFile,
+} from "./pythonCfgBuilder";
 
 export async function analyzeFlowProject(
   rootPath: string
@@ -17,21 +21,30 @@ export async function analyzeFlowProject(
   const files = scanCodeFiles(resolvedRoot);
 
   const sourceFiles = new Map<string, ts.SourceFile>();
+  const pythonFiles = new Map<string, AnalyzedPythonFile>();
   const analyzedRaw: AnalyzedFunctionRaw[] = [];
 
   for (const file of files) {
     try {
-      const { sourceFile, functions } = extractFunctionsFromFile(file);
-      sourceFiles.set(file.absPath, sourceFile);
-      for (const fn of functions) {
-        analyzedRaw.push(fn);
+      if (file.ext === ".py") {
+        const py = extractPythonFile(file);
+        pythonFiles.set(file.absPath, py);
+        for (const fn of py.functions) {
+          analyzedRaw.push(fn);
+        }
+      } else {
+        const { sourceFile, functions } = extractFunctionsFromFile(file);
+        sourceFiles.set(file.absPath, sourceFile);
+        for (const fn of functions) {
+          analyzedRaw.push(fn);
+        }
       }
     } catch {
       // Skip syntactically broken files gracefully
     }
   }
 
-  const trace = traceProjectFlows(files, sourceFiles, analyzedRaw);
+  const trace = traceProjectFlows(files, sourceFiles, analyzedRaw, pythonFiles);
   const diagnostics = buildFlowDiagnostics(
     analyzedRaw,
     trace.unmatchedHttpCalls

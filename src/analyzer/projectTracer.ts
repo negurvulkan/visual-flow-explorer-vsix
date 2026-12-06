@@ -12,8 +12,8 @@ import type {
   SwimlaneStep,
 } from "../shared/flowTypes";
 import type { AnalyzedFunctionRaw } from "./cfgBuilder";
-import { normalizeHttpPath } from "./cfgBuilder";
 import type { ScannedFile } from "./fileScanner";
+import type { AnalyzedPythonFile } from "./pythonCfgBuilder";
 
 export interface ProxyRule {
   prefix: string;
@@ -159,10 +159,9 @@ function parseProxyRules(files: ScannedFile[]): ProxyRule[] {
 
     // 1. Vite proxy rules (vite.config.*)
     if (base.startsWith("vite.config.")) {
-      const proxyBlockMatch = file.content.match(/proxy\s*:\s*\{([\s\S]*?)\n\s*\}/);
-      if (proxyBlockMatch) {
+      if (/proxy\s*:\s*\{/.test(file.content)) {
         const lines = file.content.split(/\r?\n/);
-        const ruleRegex = /["'](\/[^"']+)["']\s*:\s*\{([\s\S]*?)\}/g;
+        const ruleRegex = /["'](\/[^"']+)["']\s*:\s*\{([^{}]*)\}/g;
         let m: RegExpExecArray | null;
         while ((m = ruleRegex.exec(file.content)) !== null) {
           const prefix = m[1];
@@ -360,12 +359,85 @@ export interface ProjectTraceResult {
   unmatchedHttpCalls: UnmatchedHttpCall[];
 }
 
+function resolvePythonModule(
+  fromAbsPath: string,
+  modulePath: string,
+  importedName: string,
+  pyFiles: ScannedFile[]
+): { targetAbsPath: string; resolvedSymbol: string } | null {
+  const pyByAbs = new Map(pyFiles.map((f) => [f.absPath, f]));
+
+  // Relative import: `.service`, `..repo`, `.`
+  if (modulePath.startsWith(".")) {
+    let dots = 0;
+    while (dots < modulePath.length && modulePath[dots] === ".") dots++;
+    let baseDir = path.dirname(fromAbsPath);
+    for (let i = 1; i < dots; i++) {
+      baseDir = path.dirname(baseDir);
+    }
+    const rest = modulePath.slice(dots).replace(/\./g, path.sep);
+    const baseTarget = rest ? path.join(baseDir, rest) : baseDir;
+
+    // Case 1: `from . import service` -> baseTarget/service.py
+    if (importedName !== "*") {
+      const subMod = path.join(baseTarget, `${importedName}.py`);
+      if (pyByAbs.has(subMod)) {
+        return { targetAbsPath: subMod, resolvedSymbol: "*" };
+      }
+      const subPkg = path.join(baseTarget, importedName, "__init__.py");
+      if (pyByAbs.has(subPkg)) {
+        return { targetAbsPath: subPkg, resolvedSymbol: "*" };
+      }
+    }
+
+    // Case 2: `from .service import get_user` -> baseTarget.py
+    if (pyByAbs.has(`${baseTarget}.py`)) {
+      return { targetAbsPath: `${baseTarget}.py`, resolvedSymbol: importedName };
+    }
+    const pkgInit = path.join(baseTarget, "__init__.py");
+    if (pyByAbs.has(pkgInit)) {
+      return { targetAbsPath: pkgInit, resolvedSymbol: importedName };
+    }
+    return null;
+  }
+
+  // Absolute project import: `from app.services.users import get_user` or `from services import user_service`
+  const modSlashes = modulePath.replace(/\./g, "/");
+  if (importedName !== "*") {
+    const withSym = `${modSlashes}/${importedName}`;
+    const subHit = pyFiles.find(
+      (f) =>
+        f.relPath.endsWith(`/${withSym}.py`) ||
+        f.relPath === `${withSym}.py` ||
+        f.relPath.endsWith(`/${withSym}/__init__.py`) ||
+        f.relPath === `${withSym}/__init__.py`
+    );
+    if (subHit) {
+      return { targetAbsPath: subHit.absPath, resolvedSymbol: "*" };
+    }
+  }
+
+  const directHit = pyFiles.find(
+    (f) =>
+      f.relPath.endsWith(`/${modSlashes}.py`) ||
+      f.relPath === `${modSlashes}.py` ||
+      f.relPath.endsWith(`/${modSlashes}/__init__.py`) ||
+      f.relPath === `${modSlashes}/__init__.py`
+  );
+  if (directHit) {
+    return { targetAbsPath: directHit.absPath, resolvedSymbol: importedName };
+  }
+  return null;
+}
+
 export function traceProjectFlows(
   files: ScannedFile[],
   sourceFiles: Map<string, ts.SourceFile>,
-  analyzedRaw: AnalyzedFunctionRaw[]
+  analyzedRaw: AnalyzedFunctionRaw[],
+  pythonFiles: Map<string, AnalyzedPythonFile> = new Map()
 ): ProjectTraceResult {
   const filesByAbs = new Map(files.map((f) => [f.absPath, f]));
+  const pyScannedFiles = files.filter((f) => f.ext === ".py");
   const functionsById = new Map<string, FunctionFlow>();
   const functionsByFile = new Map<string, FunctionFlow[]>();
   const importsByFile = new Map<string, ImportBinding[]>();
@@ -378,6 +450,28 @@ export function traceProjectFlows(
   }
 
   for (const file of files) {
+    const py = pythonFiles.get(file.absPath);
+    if (py) {
+      const pyBindings: ImportBinding[] = [];
+      for (const imp of py.imports) {
+        const res = resolvePythonModule(
+          file.absPath,
+          imp.modulePath,
+          imp.importedName,
+          pyScannedFiles
+        );
+        if (res) {
+          pyBindings.push({
+            localName: imp.localName,
+            importedName: res.resolvedSymbol,
+            targetAbsPath: res.targetAbsPath,
+          });
+        }
+      }
+      importsByFile.set(file.absPath, pyBindings);
+      continue;
+    }
+
     const sf = sourceFiles.get(file.absPath);
     if (sf) {
       const imps = parseImports(sf, file.absPath, filesByAbs);
@@ -720,6 +814,78 @@ export function traceProjectFlows(
     };
     visit(sf);
   }
+
+    // 2d. Python FastAPI / Flask / Django router mounts & routes
+    const pyMountMap = new Map<string, string[]>();
+    for (const pyFile of pyScannedFiles) {
+      const py = pythonFiles.get(pyFile.absPath);
+      if (!py) continue;
+      const pyImps = importsByFile.get(pyFile.absPath) ?? [];
+      for (const m of py.mounts) {
+        if (m.targetModulePath) {
+          const resolved = resolvePythonModule(
+            pyFile.absPath,
+            m.targetModulePath,
+            "*",
+            pyScannedFiles
+          );
+          if (resolved) {
+            const list = pyMountMap.get(resolved.targetAbsPath) ?? [];
+            list.push(m.prefix);
+            pyMountMap.set(resolved.targetAbsPath, list);
+          }
+        } else if (m.targetLocalName) {
+          const imp = pyImps.find((b) => b.localName === m.targetLocalName);
+          if (imp) {
+            const list = pyMountMap.get(imp.targetAbsPath) ?? [];
+            list.push(m.prefix);
+            pyMountMap.set(imp.targetAbsPath, list);
+          }
+        }
+      }
+    }
+
+    for (const pyFile of pyScannedFiles) {
+      const py = pythonFiles.get(pyFile.absPath);
+      if (!py) continue;
+      const mountedPrefixes = pyMountMap.get(pyFile.absPath) ?? [""];
+
+      for (const r of py.routes) {
+        const localRouterPrefix = py.routerPrefixes.get(r.routerVarName) ?? "";
+        let handlerFn = r.handlerFunctionId
+          ? functionsById.get(r.handlerFunctionId)
+          : undefined;
+
+        if (!handlerFn && r.handlerRefName) {
+          const parts = r.handlerRefName.split(".");
+          handlerFn =
+            parts.length === 2
+              ? resolveCallee(pyFile.absPath, r.handlerRefName, parts[0], parts[1])
+              : resolveCallee(pyFile.absPath, r.handlerRefName);
+        }
+
+        for (const mp of mountedPrefixes) {
+          const combinedPrefix = joinPaths(mp, localRouterPrefix);
+          const fullPath = joinPaths(combinedPrefix, r.localPath);
+          routeCounter++;
+          registerRouteBinding(
+            {
+              id: `route::${routeCounter}::${r.method}::${fullPath}`,
+              method: r.method,
+              mountPath: combinedPrefix,
+              routePath: r.localPath,
+              fullPath,
+              routerFilePath: pyFile.absPath,
+              routerRelativePath: pyFile.relPath,
+              routerLine: r.line,
+              handlerFunctionId: handlerFn?.id,
+              middlewares: [],
+            },
+            handlerFn
+          );
+        }
+      }
+    }
 
   // 3. Match HTTP calls to backend routes (pick highest match score!)
   const httpCallMatches = new Map<
