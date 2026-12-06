@@ -1,8 +1,8 @@
 {
   "name": "visual-flow-explorer",
   "displayName": "Visual Flow Explorer",
-  "description": "Interactive code execution flow visualizer for TS/JS projects — Function Flowcharts (CFG), End-to-End Swimlane Flows, UML Sequence Diagrams, Step-Through Branch Simulation, and Flow Diagnostics.",
-  "version": "1.0.1",
+  "description": "Interactive code execution flow visualizer for TS/JS projects (React, Vue, Svelte, Astro, Angular, Next.js, Express, Fastify, Hono, NestJS, Prisma, Drizzle, Supabase, SQL, Vite & Nginx).",
+  "version": "1.1.0",
   "license": "MIT",
   "author": "Hanjo Winter",
   "publisher": "hanjo-winter",
@@ -138,12 +138,12 @@
       "editor/context": [
         {
           "command": "flowExplorer.showFunctionFlow",
-          "when": "editorLangId =~ /^(typescript|typescriptreact|javascript|javascriptreact)$/",
+          "when": "editorLangId =~ /^(typescript|typescriptreact|javascript|javascriptreact|vue|svelte|astro)$/",
           "group": "navigation@1"
         },
         {
           "command": "flowExplorer.traceEndToEnd",
-          "when": "editorLangId =~ /^(typescript|typescriptreact|javascript|javascriptreact)$/",
+          "when": "editorLangId =~ /^(typescript|typescriptreact|javascript|javascriptreact|vue|svelte|astro)$/",
           "group": "navigation@2"
         }
       ]

@@ -33,11 +33,25 @@ const CODE_EXTENSIONS = new Set([
   ".jsx",
   ".mjs",
   ".cjs",
+  ".vue",
+  ".svelte",
+  ".astro",
+  ".conf",
+  ".prisma",
 ]);
 
 export function inferLayerFromPath(relPath: string): LayerKind {
   const lower = relPath.toLowerCase();
   const segs = lower.split("/");
+
+  // Next.js App Router / Pages Router API routes are backend
+  if (
+    /\/api\/.*\/route\.(ts|js|mjs|cjs)$/.test(lower) ||
+    /^api\/.*\/route\.(ts|js|mjs|cjs)$/.test(lower) ||
+    lower.includes("pages/api/")
+  ) {
+    return "backend";
+  }
 
   if (
     segs.includes("frontend") ||
@@ -48,16 +62,25 @@ export function inferLayerFromPath(relPath: string): LayerKind {
     segs.includes("pages") ||
     segs.includes("hooks") ||
     lower.endsWith(".tsx") ||
-    lower.endsWith(".jsx")
+    lower.endsWith(".jsx") ||
+    lower.endsWith(".vue") ||
+    lower.endsWith(".svelte") ||
+    lower.endsWith(".astro")
   ) {
     return "frontend";
+  }
+
+  if (lower.endsWith(".conf") || lower.includes("nginx")) {
+    return "proxy";
   }
 
   if (
     segs.includes("db-init") ||
     segs.includes("database") ||
     segs.includes("migrations") ||
-    lower.endsWith(".sql")
+    segs.includes("prisma") ||
+    lower.endsWith(".sql") ||
+    lower.endsWith(".prisma")
   ) {
     return "database";
   }

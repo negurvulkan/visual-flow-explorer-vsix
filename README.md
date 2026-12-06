@@ -1,6 +1,8 @@
 # Visual Flow Explorer — VS Code Execution Flow & Flowchart Extension
 
-Interactive code execution flow visualizer for TypeScript & JavaScript projects (React, Express, Fetch/Axios, Vite Proxy, PostgreSQL/SQL). Companion extension to **Code Explorer**, focusing on **control flow, call sequences, and step-through execution**.
+By **Hanjo Winter**
+
+Interactive code execution flow visualizer for TypeScript & JavaScript projects (**React, Vue, Svelte, Astro, Angular, Next.js, Express, Fastify, Hono, Koa, NestJS, Prisma, Drizzle, Supabase, Mongoose, PostgreSQL/SQL, Vite & Nginx**). Companion extension to **Visual Code Explorer**, focusing on **control flow, call sequences, and step-through execution**.
 
 ## Features
 
@@ -39,4 +41,4 @@ npm test
 ```bash
 npm run package
 ```
-Then install via `code --install-extension visual-flow-explorer-1.0.1.vsix`.
+Then install via `code --install-extension visual-flow-explorer-1.1.0.vsix`.

@@ -205,3 +205,162 @@ export async function complexPipeline(items: string[], mode: string) {
     }
   });
 });
+
+describe("Visual Flow Explorer v1.1.0 — Modern Stacks (Next.js, NestJS, Fastify, Hono, Prisma, Supabase, Drizzle, Vue/Svelte, Nginx)", () => {
+  it("traces Vue/Svelte -> Nginx/Next -> Next.js/NestJS/Fastify/Hono -> Prisma/Supabase/Drizzle end-to-end", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "vfe-v11-test-"));
+    try {
+      fs.mkdirSync(path.join(tmpDir, "frontend/src/components"), { recursive: true });
+      fs.mkdirSync(path.join(tmpDir, "src/app/api/users/[id]"), { recursive: true });
+      fs.mkdirSync(path.join(tmpDir, "backend/src/orders"), { recursive: true });
+      fs.mkdirSync(path.join(tmpDir, "backend/src/items"), { recursive: true });
+
+      // 1. Vue SFC calling Next.js App Router API route
+      fs.writeFileSync(
+        path.join(tmpDir, "frontend/src/components/UserProfile.vue"),
+        `<template><div>{{ user }}</div></template>
+<script setup lang="ts">
+export async function loadUser(id: string) {
+  const data = await $fetch(\`/api/users/\${id}\`);
+  return data;
+}
+</script>`,
+        "utf8"
+      );
+
+      // 2. Next.js App Router API route using Prisma + NextResponse
+      fs.writeFileSync(
+        path.join(tmpDir, "src/app/api/users/[id]/route.ts"),
+        `import { NextResponse } from "next/server";
+export async function GET(_req: Request, ctx: { params: { id: string } }) {
+  const user = await prisma.user.findUnique({ where: { id: ctx.params.id } });
+  if (!user) {
+    return NextResponse.json({ error: "Not found" }, { status: 404 });
+  }
+  return NextResponse.json(user);
+}`,
+        "utf8"
+      );
+
+      // 3. Svelte SFC calling through Nginx proxy to NestJS controller -> service -> Supabase
+      fs.writeFileSync(
+        path.join(tmpDir, "frontend/src/components/OrderView.svelte"),
+        `<script lang="ts">
+export async function fetchOrder(id: string) {
+  const res = await fetch(\`/gw/orders/\${id}\`);
+  return res.json();
+}
+</script>
+<main>Order</main>`,
+        "utf8"
+      );
+
+      fs.writeFileSync(
+        path.join(tmpDir, "nginx.conf"),
+        `server {
+  location /gw/ {
+    proxy_pass http://backend:3000/;
+  }
+}`,
+        "utf8"
+      );
+
+      fs.writeFileSync(
+        path.join(tmpDir, "backend/src/orders/orders.service.ts"),
+        `export class OrdersService {
+  async findOrder(id: string) {
+    const res = await supabase.from("orders").select("*");
+    return res.data;
+  }
+}`,
+        "utf8"
+      );
+
+      fs.writeFileSync(
+        path.join(tmpDir, "backend/src/orders/orders.controller.ts"),
+        `import { OrdersService } from "./orders.service";
+@Controller("orders")
+export class OrdersController {
+  constructor(private readonly ordersService: OrdersService) {}
+
+  @Get(":id")
+  async getOne(id: string) {
+    return await this.ordersService.findOrder(id);
+  }
+}`,
+        "utf8"
+      );
+
+      // 4. Hono + Drizzle ORM route
+      fs.writeFileSync(
+        path.join(tmpDir, "backend/src/items/items.routes.ts"),
+        `const app = new Hono();
+app.get("/items", async (c) => {
+  const rows = await db.select().from(items);
+  return c.json(rows, 200);
+});`,
+        "utf8"
+      );
+
+      const project = await analyzeFlowProject(tmpDir);
+
+      // Verify Vue SFC extraction & line accuracy
+      const loadUser = Object.values(project.functions).find(
+        (f) => f.name === "loadUser" && f.relativePath.endsWith("UserProfile.vue")
+      );
+      assert.ok(loadUser, "Should extract loadUser from UserProfile.vue");
+      assert.equal(loadUser.startLine, 3, "Should preserve exact line number in .vue SFC");
+
+      // Verify Vue -> Next.js App Router -> Prisma E2E trace
+      const vueE2E = Object.values(project.endToEndFlows).find(
+        (fl) => fl.title === "loadUser"
+      );
+      assert.ok(vueE2E, "Should build E2E flow for Vue loadUser");
+      assert.ok(
+        vueE2E.steps.some((s) => s.httpPath === "/api/users/:id"),
+        "Should match Next.js App Router route /api/users/:id"
+      );
+      assert.ok(
+        vueE2E.steps.some((s) => s.sqlTable === "user" && s.sqlOp === "SELECT"),
+        "Should trace Prisma prisma.user.findUnique to database lane"
+      );
+
+      // Verify Svelte -> Nginx Proxy -> NestJS Controller -> Constructor-DI Service -> Supabase E2E trace
+      const svelteE2E = Object.values(project.endToEndFlows).find(
+        (fl) => fl.title === "fetchOrder"
+      );
+      assert.ok(svelteE2E, "Should build E2E flow for Svelte fetchOrder");
+      assert.ok(
+        svelteE2E.steps.some((s) => s.badge === "NGINX PROXY"),
+        "Should route through Nginx reverse proxy"
+      );
+      assert.ok(
+        svelteE2E.steps.some((s) => s.title === "OrdersController.getOne"),
+        "Should reach NestJS @Controller/@Get handler"
+      );
+      assert.ok(
+        svelteE2E.steps.some((s) => s.title === "OrdersService.findOrder"),
+        "Should resolve constructor-injected this.ordersService.findOrder()"
+      );
+      assert.ok(
+        svelteE2E.steps.some((s) => s.sqlTable === "orders" && s.sqlOp === "SELECT"),
+        "Should trace Supabase .from('orders').select() to database lane"
+      );
+
+      // Verify Hono + Drizzle route
+      const honoRoute = project.entryPoints.find(
+        (e) => e.kind === "http-route" && e.httpPath === "/items"
+      );
+      assert.ok(honoRoute, "Should discover Hono GET /items route");
+      const honoFlow = honoRoute.endToEndFlowId
+        ? project.endToEndFlows[honoRoute.endToEndFlowId]
+        : undefined;
+      assert.ok(
+        honoFlow?.steps.some((s) => s.sqlTable === "items" && s.sqlOp === "SELECT"),
+        "Should trace Drizzle db.select().from(items) to database lane"
+      );
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});

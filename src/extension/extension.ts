@@ -97,6 +97,9 @@ export function activate(context: vscode.ExtensionContext): void {
         { language: "typescriptreact", scheme: "file" },
         { language: "javascript", scheme: "file" },
         { language: "javascriptreact", scheme: "file" },
+        { language: "vue", scheme: "file" },
+        { language: "svelte", scheme: "file" },
+        { language: "astro", scheme: "file" },
       ],
       codeLensProvider
     )

@@ -11,6 +11,7 @@ import type {
   SqlQueryRef,
 } from "../shared/flowTypes";
 import type { ScannedFile } from "./fileScanner";
+import { extractScriptFromFile } from "./sfcExtractor";
 
 export interface CallReference {
   nodeId: string;
@@ -168,8 +169,13 @@ function detectHttpCallInNode(
     if (found) return;
     if (ts.isCallExpression(n)) {
       const exprText = n.expression.getText(sf);
-      // fetch(url, opts?)
-      if (exprText === "fetch" || exprText.endsWith(".fetch")) {
+      // fetch(url, opts?) / $fetch(url, opts?) / ofetch(url, opts?)
+      if (
+        exprText === "fetch" ||
+        exprText === "$fetch" ||
+        exprText === "ofetch" ||
+        exprText.endsWith(".fetch")
+      ) {
         const arg0 = n.arguments[0];
         if (arg0) {
           const rawPath = extractStringTemplate(arg0, sf) ?? arg0.getText(sf);
@@ -197,14 +203,14 @@ function detectHttpCallInNode(
         }
       }
 
-      // axios.get/post/put/patch/delete(url)
-      const axiosMatch = exprText.match(
-        /^(?:axios|apiClient|httpClient)\.(get|post|put|patch|delete|request)$/i
+      // axios / ky / Angular this.http / httpClient / apiClient
+      const httpClientMatch = exprText.match(
+        /^(?:this\.)?(?:axios|ky|http|httpClient|apiClient)\.(get|post|put|patch|delete|head|options|request)$/i
       );
-      if (axiosMatch && n.arguments[0]) {
+      if (httpClientMatch && n.arguments[0]) {
         const rawPath = extractStringTemplate(n.arguments[0], sf) ?? n.arguments[0].getText(sf);
         found = {
-          method: axiosMatch[1].toUpperCase(),
+          method: httpClientMatch[1].toUpperCase(),
           rawPath,
           normalizedPath: normalizeHttpPath(rawPath),
           line: getLine(sf, n.getStart(sf)),
@@ -220,6 +226,49 @@ function detectHttpCallInNode(
   return found;
 }
 
+const PRISMA_OP_MAP: Record<string, string> = {
+  findMany: "SELECT",
+  findUnique: "SELECT",
+  findUniqueOrThrow: "SELECT",
+  findFirst: "SELECT",
+  findFirstOrThrow: "SELECT",
+  count: "SELECT",
+  aggregate: "SELECT",
+  groupBy: "SELECT",
+  create: "INSERT",
+  createMany: "INSERT",
+  createManyAndReturn: "INSERT",
+  update: "UPDATE",
+  updateMany: "UPDATE",
+  upsert: "UPSERT",
+  delete: "DELETE",
+  deleteMany: "DELETE",
+};
+
+const SUPABASE_OP_MAP: Record<string, string> = {
+  select: "SELECT",
+  insert: "INSERT",
+  update: "UPDATE",
+  upsert: "UPSERT",
+  delete: "DELETE",
+};
+
+const MONGOOSE_OP_MAP: Record<string, string> = {
+  find: "SELECT",
+  findOne: "SELECT",
+  findById: "SELECT",
+  countDocuments: "SELECT",
+  create: "INSERT",
+  insertMany: "INSERT",
+  updateOne: "UPDATE",
+  updateMany: "UPDATE",
+  findByIdAndUpdate: "UPDATE",
+  findOneAndUpdate: "UPDATE",
+  deleteOne: "DELETE",
+  deleteMany: "DELETE",
+  findByIdAndDelete: "DELETE",
+};
+
 function detectSqlQueryInNode(
   node: ts.Node,
   sf: ts.SourceFile
@@ -229,7 +278,17 @@ function detectSqlQueryInNode(
     if (found) return;
     if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression)) {
       const prop = n.expression.name.text;
-      if (prop === "query" || prop === "execute" || prop === "raw") {
+      const line = getLine(sf, n.getStart(sf));
+      const snippet = cleanText(n.getText(sf), 110);
+
+      // 1. Raw SQL: pool.query / db.execute / prisma.$queryRaw
+      if (
+        prop === "query" ||
+        prop === "execute" ||
+        prop === "raw" ||
+        prop === "$queryRaw" ||
+        prop === "$executeRaw"
+      ) {
         const arg0 = n.arguments[0];
         if (arg0) {
           const parsed = extractSqlFromExpression(arg0, sf);
@@ -237,8 +296,94 @@ function detectSqlQueryInNode(
             found = {
               op: parsed.op,
               table: parsed.table,
-              line: getLine(sf, n.getStart(sf)),
+              line,
               snippet: parsed.snippet,
+            };
+            return;
+          }
+        }
+      }
+
+      // 2. Prisma: prisma.<model>.findMany(...) or this.prisma.<model>.create(...)
+      if (
+        prop in PRISMA_OP_MAP &&
+        ts.isPropertyAccessExpression(n.expression.expression)
+      ) {
+        const modelName = n.expression.expression.name.text;
+        const rootText = n.expression.expression.expression.getText(sf);
+        if (/(?:^|\.)(?:prisma|tx|prismaClient)$/i.test(rootText)) {
+          found = {
+            op: PRISMA_OP_MAP[prop],
+            table: modelName.toLowerCase(),
+            line,
+            snippet,
+          };
+          return;
+        }
+      }
+
+      // 3. Supabase: supabase.from("table").select(...) / .insert(...) / .update(...) / .delete(...)
+      if (prop in SUPABASE_OP_MAP) {
+        const chainText = n.expression.expression.getText(sf);
+        const fromMatch = chainText.match(
+          /\b(?:supabase|supabaseClient|sb)\s*\.\s*from\s*\(\s*["'`]([a-zA-Z0-9_]+)["'`]\s*\)/i
+        );
+        if (fromMatch) {
+          found = {
+            op: SUPABASE_OP_MAP[prop],
+            table: fromMatch[1].toLowerCase(),
+            line,
+            snippet,
+          };
+          return;
+        }
+      }
+
+      // 4. Drizzle ORM: db.select().from(countries) | db.insert(countries) | db.update(countries) | db.delete(countries)
+      if (prop === "from" && n.arguments[0]) {
+        const chainText = n.expression.expression.getText(sf);
+        if (/\bdb\s*\.\s*select\b/i.test(chainText)) {
+          const tbl = n.arguments[0].getText(sf).replace(/['"`]/g, "").split(".").pop() ?? "";
+          if (/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(tbl)) {
+            found = { op: "SELECT", table: tbl.toLowerCase(), line, snippet };
+            return;
+          }
+        }
+      }
+      if (
+        (prop === "insert" || prop === "update" || prop === "delete") &&
+        n.arguments[0] &&
+        ts.isIdentifier(n.expression.expression) &&
+        /^(?:db|drizzle|tx)$/i.test(n.expression.expression.text)
+      ) {
+        const tbl = n.arguments[0].getText(sf).replace(/['"`]/g, "").split(".").pop() ?? "";
+        if (/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(tbl)) {
+          found = {
+            op: prop.toUpperCase(),
+            table: tbl.toLowerCase(),
+            line,
+            snippet,
+          };
+          return;
+        }
+      }
+
+      // 5. Mongoose / TypeORM: UserModel.find(...) / userRepo.findOne(...)
+      if (prop in MONGOOSE_OP_MAP && ts.isIdentifier(n.expression.expression)) {
+        const targetObj = n.expression.expression.text;
+        if (
+          /Model$/.test(targetObj) ||
+          /Repo(?:sitory)?$/i.test(targetObj)
+        ) {
+          const cleanedTable = targetObj
+            .replace(/(?:Model|Repository|Repo)$/i, "")
+            .toLowerCase();
+          if (cleanedTable) {
+            found = {
+              op: MONGOOSE_OP_MAP[prop],
+              table: cleanedTable,
+              line,
+              snippet,
             };
             return;
           }
@@ -256,6 +401,7 @@ function detectExpressResponse(
   sf: ts.SourceFile
 ): { status?: number; label: string; badge: string } | null {
   const txt = node.getText(sf);
+  // Express: res.status(404).json(...)
   const statusJson = txt.match(/\bres\.status\((\d{3})\)\.(json|send|end)\s*\(/);
   if (statusJson) {
     const code = Number(statusJson[1]);
@@ -271,6 +417,41 @@ function detectExpressResponse(
       status: 200,
       badge: "RES 200",
       label: `Send HTTP response (${directRes[1]})`,
+    };
+  }
+  // Fastify: reply.code(404).send(...) / reply.status(200).send(...) / reply.send(...)
+  const fastifyStatus = txt.match(/\breply\.(?:code|status)\((\d{3})\)\.send\s*\(/);
+  if (fastifyStatus) {
+    const code = Number(fastifyStatus[1]);
+    return {
+      status: code,
+      badge: `RES ${code}`,
+      label: `Fastify reply ${code}`,
+    };
+  }
+  if (/\breply\.send\s*\(/.test(txt)) {
+    return { status: 200, badge: "RES 200", label: "Fastify reply.send()" };
+  }
+  // Hono: c.json(data, 201?) / c.text(...)
+  const honoMatch = txt.match(/\bc\.(json|text|html)\s*\([^,)]*(?:,\s*(\d{3}))?/);
+  if (honoMatch) {
+    const code = honoMatch[2] ? Number(honoMatch[2]) : 200;
+    return {
+      status: code,
+      badge: `RES ${code}`,
+      label: `Hono c.${honoMatch[1]}() (${code})`,
+    };
+  }
+  // Next.js: NextResponse.json(data, { status: 404 }) / Response.json(...)
+  const nextResMatch = txt.match(
+    /\b(?:NextResponse|Response)\.json\s*\([\s\S]*?(?:status\s*:\s*(\d{3}))?/
+  );
+  if (nextResMatch) {
+    const code = nextResMatch[1] ? Number(nextResMatch[1]) : 200;
+    return {
+      status: code,
+      badge: `RES ${code}`,
+      label: `NextResponse JSON (${code})`,
     };
   }
   const helperRes = txt.match(/\bsendSuccess\s*\(\s*res\s*,\s*([^)]+)\)/);
@@ -343,13 +524,37 @@ function extractPrimaryCall(
             "Date",
             "res",
             "req",
+            "reply",
+            "c",
+            "NextResponse",
+            "Response",
             "e",
             "event",
             "params",
             "pool",
+            "prisma",
+            "supabase",
+            "db",
           ].includes(obj) &&
           !["map", "filter", "forEach", "slice", "sort", "push", "trim", "toLowerCase", "toUpperCase", "then", "catch", "finally", "json", "text"].includes(mem)
         ) {
+          if (!best || (awaiting && !best.isAsync)) {
+            best = {
+              calleeName: `${obj}.${mem}`,
+              objectName: obj,
+              memberName: mem,
+              isAsync: awaiting,
+            };
+          }
+        }
+      } else if (
+        ts.isPropertyAccessExpression(expr) &&
+        ts.isPropertyAccessExpression(expr.expression) &&
+        expr.expression.expression.kind === ts.SyntaxKind.ThisKeyword
+      ) {
+        const obj = expr.expression.name.text;
+        const mem = expr.name.text;
+        if (!["http", "httpClient", "prisma", "supabase", "db"].includes(obj)) {
           if (!best || (awaiting && !best.isAsync)) {
             best = {
               calleeName: `${obj}.${mem}`,
@@ -1417,21 +1622,25 @@ export function extractFunctionsFromFile(
   sourceFile: ts.SourceFile;
   functions: AnalyzedFunctionRaw[];
 } {
-  const scriptKind =
-    file.ext === ".tsx"
-      ? ts.ScriptKind.TSX
-      : file.ext === ".jsx"
-      ? ts.ScriptKind.JSX
-      : file.ext === ".js" || file.ext === ".mjs" || file.ext === ".cjs"
-      ? ts.ScriptKind.JS
-      : ts.ScriptKind.TS;
+  if (file.ext === ".conf" || file.ext === ".prisma") {
+    const emptySf = ts.createSourceFile(
+      file.absPath,
+      "",
+      ts.ScriptTarget.Latest,
+      true,
+      ts.ScriptKind.TS
+    );
+    return { sourceFile: emptySf, functions: [] };
+  }
+
+  const extracted = extractScriptFromFile(file.content, file.ext);
 
   const sf = ts.createSourceFile(
     file.absPath,
-    file.content,
+    extracted.code,
     ts.ScriptTarget.Latest,
     true,
-    scriptKind
+    extracted.scriptKind
   );
 
   const results: AnalyzedFunctionRaw[] = [];

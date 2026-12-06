@@ -78,13 +78,16 @@ function resolveRelativeImport(
     return rawTarget;
   }
 
-  // Strip .js/.jsx/.mjs and try .ts/.tsx
+  // Strip .js/.jsx/.mjs and try .ts/.tsx/.vue/.svelte/.astro
   const withoutExt = rawTarget.replace(/\.(js|jsx|mjs|cjs|ts|tsx)$/i, "");
   const candidates = [
     `${rawTarget}.ts`,
     `${rawTarget}.tsx`,
     `${rawTarget}.js`,
     `${rawTarget}.jsx`,
+    `${rawTarget}.vue`,
+    `${rawTarget}.svelte`,
+    `${rawTarget}.astro`,
     `${withoutExt}.ts`,
     `${withoutExt}.tsx`,
     `${withoutExt}.js`,
@@ -149,36 +152,138 @@ function parseImports(
   return bindings;
 }
 
-function parseViteProxyRules(files: ScannedFile[]): ProxyRule[] {
+function parseProxyRules(files: ScannedFile[]): ProxyRule[] {
   const rules: ProxyRule[] = [];
   for (const file of files) {
     const base = path.basename(file.relPath).toLowerCase();
-    if (!base.startsWith("vite.config.")) continue;
 
-    const proxyBlockMatch = file.content.match(/proxy\s*:\s*\{([\s\S]*?)\n\s*\}/);
-    if (!proxyBlockMatch) continue;
+    // 1. Vite proxy rules (vite.config.*)
+    if (base.startsWith("vite.config.")) {
+      const proxyBlockMatch = file.content.match(/proxy\s*:\s*\{([\s\S]*?)\n\s*\}/);
+      if (proxyBlockMatch) {
+        const lines = file.content.split(/\r?\n/);
+        const ruleRegex = /["'](\/[^"']+)["']\s*:\s*\{([\s\S]*?)\}/g;
+        let m: RegExpExecArray | null;
+        while ((m = ruleRegex.exec(file.content)) !== null) {
+          const prefix = m[1];
+          const body = m[2];
+          const targetMatch = body.match(/target\s*:\s*["']([^"']+)["']/);
+          const target = targetMatch ? targetMatch[1] : "http://localhost:3000";
+          const stripPrefix =
+            /rewrite\s*:/.test(body) && body.includes(prefix.replace("/", ""));
+          const lineIdx = lines.findIndex(
+            (l) => l.includes(`"${prefix}"`) || l.includes(`'${prefix}'`)
+          );
+          rules.push({
+            prefix,
+            target,
+            stripPrefix,
+            filePath: file.absPath,
+            relativePath: file.relPath,
+            line: lineIdx >= 0 ? lineIdx + 1 : 1,
+          });
+        }
+      }
+      continue;
+    }
 
-    const lines = file.content.split(/\r?\n/);
-    const ruleRegex = /["'](\/[^"']+)["']\s*:\s*\{([\s\S]*?)\}/g;
-    let m: RegExpExecArray | null;
-    while ((m = ruleRegex.exec(file.content)) !== null) {
-      const prefix = m[1];
-      const body = m[2];
-      const targetMatch = body.match(/target\s*:\s*["']([^"']+)["']/);
-      const target = targetMatch ? targetMatch[1] : "http://localhost:3000";
-      const stripPrefix = /rewrite\s*:/.test(body) && body.includes(prefix.replace("/", ""));
-      const lineIdx = lines.findIndex((l) => l.includes(`"${prefix}"`) || l.includes(`'${prefix}'`));
-      rules.push({
-        prefix,
-        target,
-        stripPrefix,
-        filePath: file.absPath,
-        relativePath: file.relPath,
-        line: lineIdx >= 0 ? lineIdx + 1 : 1,
-      });
+    // 2. Next.js rewrites (next.config.*)
+    if (base.startsWith("next.config.")) {
+      const rewriteRe =
+        /source\s*:\s*["'](\/[^"']+)["'][\s\S]*?destination\s*:\s*["']([^"']+)["']/g;
+      let m: RegExpExecArray | null;
+      while ((m = rewriteRe.exec(file.content)) !== null) {
+        const rawSource = m[1].replace(/\/:path\*?$/, "").replace(/\/\*$/, "") || "/";
+        const dest = m[2];
+        const line = file.content.slice(0, m.index).split("\n").length;
+        const destPath = dest.replace(/^https?:\/\/[^/]+/i, "").replace(/\/:path\*?$/, "");
+        const stripPrefix =
+          rawSource !== "/" && !destPath.startsWith(rawSource);
+        rules.push({
+          prefix: rawSource,
+          target: dest,
+          stripPrefix,
+          filePath: file.absPath,
+          relativePath: file.relPath,
+          line,
+        });
+      }
+      continue;
+    }
+
+    // 3. Nginx reverse proxy (nginx.conf / *.conf)
+    if (file.ext === ".conf" || base.includes("nginx")) {
+      const locRe =
+        /location\s+(?:~\*?\s+|=\s+|\^~\s+)?(\/[^\s{]+)\s*\{([\s\S]*?)\}/g;
+      let m: RegExpExecArray | null;
+      while ((m = locRe.exec(file.content)) !== null) {
+        const rawLoc = m[1].replace(/\/+$/, "") || "/";
+        const body = m[2];
+        const passMatch = body.match(/proxy_pass\s+(https?:\/\/[^\s;]+)\s*;/i);
+        if (!passMatch) continue;
+        const target = passMatch[1];
+        const line = file.content.slice(0, m.index).split("\n").length;
+        // In Nginx, `location /api/ { proxy_pass http://backend:3000/; }` strips `/api`
+        const hasTargetPath = /^https?:\/\/[^/]+\//i.test(target);
+        const stripPrefix =
+          rawLoc !== "/" &&
+          (hasTargetPath || /\brewrite\s+\^?\/?/.test(body));
+        rules.push({
+          prefix: rawLoc,
+          target,
+          stripPrefix,
+          filePath: file.absPath,
+          relativePath: file.relPath,
+          line,
+        });
+      }
     }
   }
   return rules;
+}
+
+function inferNextJsRoutePath(relPath: string): string | null {
+  const normalized = relPath.replace(/\\/g, "/");
+  const m = normalized.match(/(?:^|\/)(?:src\/)?app(\/api(?:\/.*)?)\/route\.(?:ts|js|mjs|cjs)$/i);
+  if (!m) return null;
+  const raw = m[1];
+  const segments = raw
+    .split("/")
+    .filter(Boolean)
+    // Strip Next.js route groups like (admin)
+    .filter((seg) => !(seg.startsWith("(") && seg.endsWith(")")))
+    // Convert [id] / [...slug] / [[...slug]] -> :id / :slug
+    .map((seg) => {
+      const dyn = seg.match(/^\[(?:\[\.{3}|\.{3})?([^\]]+?)\]\]?$/);
+      return dyn ? `:${dyn[1]}` : seg;
+    });
+  return "/" + segments.join("/");
+}
+
+function getDecoratorStringArg(
+  node: ts.Node,
+  decoratorNames: Set<string>,
+  sf: ts.SourceFile
+): { name: string; arg: string } | null {
+  if (!ts.canHaveDecorators(node)) return null;
+  const decorators = ts.getDecorators(node);
+  if (!decorators) return null;
+
+  for (const dec of decorators) {
+    if (ts.isCallExpression(dec.expression) && ts.isIdentifier(dec.expression.expression)) {
+      const name = dec.expression.expression.text;
+      if (decoratorNames.has(name)) {
+        const a0 = dec.expression.arguments[0];
+        const arg =
+          a0 && (ts.isStringLiteral(a0) || ts.isNoSubstitutionTemplateLiteral(a0))
+            ? a0.text
+            : "";
+        return { name, arg };
+      }
+    }
+  }
+  void sf;
+  return null;
 }
 
 function joinPaths(a: string, b: string): string {
@@ -275,7 +380,34 @@ export function traceProjectFlows(
   for (const file of files) {
     const sf = sourceFiles.get(file.absPath);
     if (sf) {
-      importsByFile.set(file.absPath, parseImports(sf, file.absPath, filesByAbs));
+      const imps = parseImports(sf, file.absPath, filesByAbs);
+      // Also map constructor-injected NestJS/Angular class fields:
+      // constructor(private readonly usersService: UsersService) -> localName "usersService" resolves to UsersService's file
+      for (const stmt of sf.statements) {
+        if (!ts.isClassDeclaration(stmt)) continue;
+        for (const member of stmt.members) {
+          if (!ts.isConstructorDeclaration(member)) continue;
+          for (const param of member.parameters) {
+            if (
+              ts.isIdentifier(param.name) &&
+              param.type &&
+              ts.isTypeReferenceNode(param.type) &&
+              ts.isIdentifier(param.type.typeName)
+            ) {
+              const typeName = param.type.typeName.text;
+              const matchedImp = imps.find((b) => b.localName === typeName);
+              if (matchedImp) {
+                imps.push({
+                  localName: param.name.text,
+                  importedName: "*",
+                  targetAbsPath: matchedImp.targetAbsPath,
+                });
+              }
+            }
+          }
+        }
+      }
+      importsByFile.set(file.absPath, imps);
     }
   }
 
@@ -346,8 +478,8 @@ export function traceProjectFlows(
     }
   }
 
-  // 2. Parse Vite proxy rules & Express mounts/routes
-  const proxyRules = parseViteProxyRules(files);
+  // 2. Parse proxy rules (Vite, Next.js, Nginx) & mounts/routes (Express, Fastify, Hono, Koa, Next.js App Router, NestJS)
+  const proxyRules = parseProxyRules(files);
   const routerMounts = new Map<string, string[]>(); // routerFileAbs -> mountPaths[]
 
   for (const file of files) {
@@ -358,22 +490,49 @@ export function traceProjectFlows(
     const visit = (node: ts.Node) => {
       if (
         ts.isCallExpression(node) &&
-        ts.isPropertyAccessExpression(node.expression) &&
-        node.expression.name.text === "use"
+        ts.isPropertyAccessExpression(node.expression)
       ) {
-        const arg0 = node.arguments[0];
-        const arg1 = node.arguments[1];
-        if (
-          arg0 &&
-          (ts.isStringLiteral(arg0) || ts.isNoSubstitutionTemplateLiteral(arg0)) &&
-          arg1 &&
-          ts.isIdentifier(arg1)
-        ) {
-          const imp = imports.find((b) => b.localName === arg1.text);
-          if (imp) {
-            const list = routerMounts.get(imp.targetAbsPath) ?? [];
-            list.push(arg0.text);
-            routerMounts.set(imp.targetAbsPath, list);
+        const propName = node.expression.name.text;
+        // Express app.use("/prefix", router) & Hono app.route("/prefix", subApp)
+        if (propName === "use" || propName === "route") {
+          const arg0 = node.arguments[0];
+          const arg1 = node.arguments[1];
+          if (
+            arg0 &&
+            (ts.isStringLiteral(arg0) || ts.isNoSubstitutionTemplateLiteral(arg0)) &&
+            arg1 &&
+            ts.isIdentifier(arg1)
+          ) {
+            const imp = imports.find((b) => b.localName === arg1.text);
+            if (imp) {
+              const list = routerMounts.get(imp.targetAbsPath) ?? [];
+              list.push(arg0.text);
+              routerMounts.set(imp.targetAbsPath, list);
+            }
+          }
+        }
+
+        // Fastify: fastify.register(routesPlugin, { prefix: "/countries" })
+        if (propName === "register" && node.arguments.length >= 2) {
+          const arg0 = node.arguments[0];
+          const arg1 = node.arguments[1];
+          if (ts.isIdentifier(arg0) && ts.isObjectLiteralExpression(arg1)) {
+            const imp = imports.find((b) => b.localName === arg0.text);
+            if (imp) {
+              for (const p of arg1.properties) {
+                if (
+                  ts.isPropertyAssignment(p) &&
+                  ts.isIdentifier(p.name) &&
+                  p.name.text === "prefix" &&
+                  (ts.isStringLiteral(p.initializer) ||
+                    ts.isNoSubstitutionTemplateLiteral(p.initializer))
+                ) {
+                  const list = routerMounts.get(imp.targetAbsPath) ?? [];
+                  list.push(p.initializer.text);
+                  routerMounts.set(imp.targetAbsPath, list);
+                }
+              }
+            }
           }
         }
       }
@@ -385,11 +544,97 @@ export function traceProjectFlows(
   const routes: ExpressRouteBinding[] = [];
   let routeCounter = 0;
 
+  const registerRouteBinding = (binding: ExpressRouteBinding, handlerFn?: FunctionFlow) => {
+    routes.push(binding);
+    if (handlerFn && !handlerFn.routeInfo) {
+      const info: RouteInfo = {
+        method: binding.method,
+        mountPath: binding.mountPath,
+        routePath: binding.routePath,
+        fullPath: binding.fullPath,
+        routerFilePath: binding.routerFilePath,
+        routerLine: binding.routerLine,
+        middlewares: binding.middlewares,
+      };
+      handlerFn.routeInfo = info;
+    }
+  };
+
+  const NEST_HTTP_DECORATORS = new Set(["Get", "Post", "Put", "Patch", "Delete", "Head", "Options"]);
+  const NEXT_HTTP_EXPORTS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]);
+
   for (const file of files) {
     const sf = sourceFiles.get(file.absPath);
     if (!sf) continue;
     const mountPaths = routerMounts.get(file.absPath) ?? [""];
 
+    // 2a. Next.js App Router: app/api/**/route.ts exporting GET / POST / ...
+    const nextRoutePath = inferNextJsRoutePath(file.relPath);
+    if (nextRoutePath) {
+      const fileFns = functionsByFile.get(file.absPath) ?? [];
+      for (const fn of fileFns) {
+        if (fn.isExported && NEXT_HTTP_EXPORTS.has(fn.name)) {
+          routeCounter++;
+          registerRouteBinding(
+            {
+              id: `route::${routeCounter}::${fn.name}::${nextRoutePath}`,
+              method: fn.name,
+              mountPath: "",
+              routePath: nextRoutePath,
+              fullPath: nextRoutePath,
+              routerFilePath: file.absPath,
+              routerRelativePath: file.relPath,
+              routerLine: fn.startLine,
+              handlerFunctionId: fn.id,
+              middlewares: [],
+            },
+            fn
+          );
+        }
+      }
+    }
+
+    // 2b. NestJS Decorators: @Controller("countries") + @Get(":id")
+    for (const stmt of sf.statements) {
+      if (!ts.isClassDeclaration(stmt) || !stmt.name) continue;
+      const ctrlDec = getDecoratorStringArg(stmt, new Set(["Controller"]), sf);
+      if (!ctrlDec) continue;
+      const clsName = stmt.name.text;
+      const ctrlPrefix = ctrlDec.arg ? joinPaths("", ctrlDec.arg) : "";
+      const fileFns = functionsByFile.get(file.absPath) ?? [];
+
+      for (const member of stmt.members) {
+        if (!ts.isMethodDeclaration(member) || !member.name) continue;
+        const httpDec = getDecoratorStringArg(member, NEST_HTTP_DECORATORS, sf);
+        if (!httpDec) continue;
+        const method = httpDec.name.toUpperCase();
+        const localPath = httpDec.arg ? joinPaths("", httpDec.arg) : "/";
+        const fullPath = joinPaths(ctrlPrefix, localPath);
+        const mName = member.name.getText(sf);
+        const handlerFn = fileFns.find(
+          (f) => f.qualifiedName === `${clsName}.${mName}` || f.name === mName
+        );
+        const line = sf.getLineAndCharacterOfPosition(member.getStart(sf)).line + 1;
+        routeCounter++;
+        registerRouteBinding(
+          {
+            id: `route::${routeCounter}::${method}::${fullPath}`,
+            method,
+            mountPath: ctrlPrefix,
+            routePath: localPath,
+            fullPath,
+            routerFilePath: file.absPath,
+            routerRelativePath: file.relPath,
+            routerLine: line,
+            handlerFunctionId: handlerFn?.id,
+            middlewares: [],
+          },
+          handlerFn
+        );
+      }
+    }
+
+    // 2c. Express / Fastify / Hono / Koa call-based routes
     const visit = (node: ts.Node) => {
       if (
         ts.isCallExpression(node) &&
@@ -399,7 +644,14 @@ export function traceProjectFlows(
         const method = node.expression.name.text.toLowerCase();
         if (
           ["get", "post", "put", "patch", "delete"].includes(method) &&
-          (objText === "router" || objText === "app" || objText.endsWith("Router"))
+          (objText === "router" ||
+            objText === "app" ||
+            objText === "fastify" ||
+            objText === "server" ||
+            objText === "hono" ||
+            objText === "api" ||
+            objText.endsWith("Router") ||
+            objText.endsWith("App"))
         ) {
           const arg0 = node.arguments[0];
           if (
@@ -445,32 +697,21 @@ export function traceProjectFlows(
             for (const mountPath of mountPaths) {
               const fullPath = joinPaths(mountPath, routePath);
               routeCounter++;
-              const binding: ExpressRouteBinding = {
-                id: `route::${routeCounter}::${method.toUpperCase()}::${fullPath}`,
-                method: method.toUpperCase(),
-                mountPath,
-                routePath,
-                fullPath,
-                routerFilePath: file.absPath,
-                routerRelativePath: file.relPath,
-                routerLine: line,
-                handlerFunctionId: handlerFn?.id,
-                middlewares,
-              };
-              routes.push(binding);
-
-              if (handlerFn && !handlerFn.routeInfo) {
-                const info: RouteInfo = {
-                  method: binding.method,
+              registerRouteBinding(
+                {
+                  id: `route::${routeCounter}::${method.toUpperCase()}::${fullPath}`,
+                  method: method.toUpperCase(),
                   mountPath,
                   routePath,
                   fullPath,
                   routerFilePath: file.absPath,
+                  routerRelativePath: file.relPath,
                   routerLine: line,
+                  handlerFunctionId: handlerFn?.id,
                   middlewares,
-                };
-                handlerFn.routeInfo = info;
-              }
+                },
+                handlerFn
+              );
             }
           }
         }
@@ -707,13 +948,20 @@ export function traceProjectFlows(
               "proxy",
               match.proxyRule.filePath
             );
+            const proxyBase = path.basename(match.proxyRule.relativePath).toLowerCase();
+            const proxyBadge =
+              proxyBase.endsWith(".conf") || proxyBase.includes("nginx")
+                ? "NGINX PROXY"
+                : proxyBase.startsWith("next.config.")
+                  ? "NEXT REWRITE"
+                  : "VITE PROXY";
             steps.push({
               id: proxyStepId,
               layer: "proxy",
               laneTitle: LANE_TITLES.proxy,
               moduleLabel: path.basename(match.proxyRule.relativePath),
               title: `${match.proxyRule.prefix} → ${match.route.fullPath}`,
-              badge: "VITE PROXY",
+              badge: proxyBadge,
               codeLabel: `rewrite ${httpCall.normalizedPath} → ${match.route.fullPath}`,
               fullCode: `Target: ${match.proxyRule.target}\nPrefix: ${match.proxyRule.prefix}`,
               nodeKind: "http",
